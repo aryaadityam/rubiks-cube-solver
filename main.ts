@@ -508,17 +508,65 @@ const T = {};
 // moves. Built by setting the coordinate on a solved cube, turning it, and
 // reading the coordinate back; a coordinate's transition depends only on
 // itself, so the representative is exact.
+// Scratch buffers for the table builder's move application: the same
+// multiply as `multiply`, but writing into preallocated arrays (ping-pong)
+// instead of allocating four fresh arrays per quarter turn. Used only
+// while building tables, where each coordinate's representative cube is
+// set fresh for every state: a coordinate's evolution under a move
+// depends only on its own array (positions evolve independently of
+// orientations and vice versa), so sharing buffers cannot leak between
+// states and the tables come out identical.
+const _scA = { cp: new Array(8), co: new Array(8), ep: new Array(12), eo: new Array(12) };
+const _scB = { cp: new Array(8), co: new Array(8), ep: new Array(12), eo: new Array(12) };
+let _scFlip = false;
+function multiplyScratch(c, m) {
+  const dst = _scFlip ? _scA : _scB;
+  _scFlip = !_scFlip;
+  const dcp = dst.cp;
+  const dco = dst.co;
+  const dep = dst.ep;
+  const deo = dst.eo;
+  const scp = c.cp;
+  const sco = c.co;
+  const sep = c.ep;
+  const seo = c.eo;
+  const mcp = m.cp;
+  const mco = m.co;
+  const mep = m.ep;
+  const meo = m.eo;
+  for (let to = 0; to < 8; to++) {
+    const from = mcp[to];
+    dcp[to] = scp[from];
+    dco[to] = (sco[from] + mco[to]) % 3;
+  }
+  for (let to = 0; to < 12; to++) {
+    const from = mep[to];
+    dep[to] = sep[from];
+    deo[to] = (seo[from] + meo[to]) % 2;
+  }
+  c.cp = dcp;
+  c.co = dco;
+  c.ep = dep;
+  c.eo = deo;
+  return c;
+}
+function applyMoveScratch(c, m) {
+  const face = BASIC[(m / 3) | 0];
+  for (let k = 0; k <= m % 3; k++) multiplyScratch(c, face);
+  return c;
+}
 function buildMoveTable(corners, coord, size) {
   const table = new Int32Array(size * 18);
+  const cube = solvedCube();
+  const cd = COORD[coord];
   for (let i = 0; i < size; i++) {
-    const cube = solvedCube();
-    COORD[coord].set(cube, i);
+    cd.set(cube, i);
     for (let f = 0; f < 6; f++) {
       for (let k = 0; k < 3; k++) {
-        applyMove(cube, f * 3);
-        table[i * 18 + f * 3 + k] = COORD[coord].get(cube);
+        applyMoveScratch(cube, f * 3);
+        table[i * 18 + f * 3 + k] = cd.get(cube);
       }
-      applyMove(cube, f * 3);
+      applyMoveScratch(cube, f * 3);
     }
   }
   return table;
@@ -551,9 +599,75 @@ function buildPruningTable(size, moves, next) {
 // tracked edges never leave the eight non-slice slots.
 function initTables() {
   if (T.ready) return;
+  // BFS over (coord, slice) states, index = coord * N_SLICE1 + slice:
+  // typed queue and per-state index splitting instead of a closure with
+  // per-edge divisions. Same graph, same distances, same table.
+  function buildSlicePruning(size, coordTable) {
+    const table = new Uint8Array(size).fill(255);
+    table[0] = 0;
+    const queue = new Int32Array(size);
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = 0;
+    const sm = T.sliceMove;
+    while (head < tail) {
+      const i = queue[head++];
+      const d = table[i];
+      const slice = i % N_SLICE1;
+      const cB = ((i / N_SLICE1) | 0) * 18;
+      const sB = slice * 18;
+      for (let m = 0; m < 18; m++) {
+        const j = coordTable[cB + m] * N_SLICE1 + sm[sB + m];
+        if (table[j] === 255) {
+          table[j] = d + 1;
+          queue[tail++] = j;
+        }
+      }
+    }
+    return table;
+  }
+  // BFS over (coord, slice, parity) states, index = coord * 48 + slice * 2
+  // + parity, edges restricted to MOVES2. Same graph, distances and table
+  // as the generic builder produced.
+  function buildParityPruning(size, coordTable) {
+    const table = new Uint8Array(size).fill(255);
+    table[0] = 0;
+    const queue = new Int32Array(size);
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = 0;
+    const frT = T.FRtoBR;
+    while (head < tail) {
+      const i = queue[head++];
+      const d = table[i];
+      const parity = i % 2;
+      const slice = ((i / 2) | 0) % N_SLICE2;
+      const cB = ((i / 48) | 0) * 18;
+      const sB = slice * 18;
+      const pB = parity * 18;
+      for (let k = 0; k < MOVES2.length; k++) {
+        const m = MOVES2[k];
+        const j = coordTable[cB + m] * 48 + frT[sB + m] * 2 + PARITY_FLAT[pB + m];
+        if (table[j] === 255) {
+          table[j] = d + 1;
+          queue[tail++] = j;
+        }
+      }
+    }
+    return table;
+  }
   T.twist = buildMoveTable(true, 'twist', N_TWIST);
   T.flip = buildMoveTable(false, 'flip', N_FLIP);
   T.FRtoBR = buildMoveTable(false, 'FRtoBR', N_FRtoBR);
+  // The slice coordinate after each move, precomputed so the phase-1 inner
+  // loop needs one lookup instead of an index multiply and a division:
+  // sliceMove[slice * 18 + m] === (FRtoBR[(slice * 24) * 18 + m] / 24) | 0.
+  T.sliceMove = new Int32Array(N_SLICE1 * 18);
+  for (let s = 0; s < N_SLICE1; s++) {
+    const rowBase = s * 24 * 18;
+    const outBase = s * 18;
+    for (let m = 0; m < 18; m++) T.sliceMove[outBase + m] = (T.FRtoBR[rowBase + m] / 24) | 0;
+  }
   T.URFtoDLF = buildMoveTable(true, 'URFtoDLF', N_URFtoDLF);
   T.URtoDF = buildMoveTable(false, 'URtoDF', N_URtoDF);
   T.URtoUL = buildMoveTable(false, 'URtoUL', N_URtoUL);
@@ -578,38 +692,41 @@ function initTables() {
       T.merge[x * 336 + y] = clash ? -1 : COORD.URtoDF.get(b);
     }
   }
-  T.sliceTwist = buildPruningTable(N_SLICE1 * N_TWIST, ALL_MOVES, (i, m) => {
-    const slice = i % N_SLICE1;
-    const twist = (i / N_SLICE1) | 0;
-    return T.twist[twist * 18 + m] * N_SLICE1 + ((T.FRtoBR[slice * 24 * 18 + m] / 24) | 0);
-  });
-  T.sliceFlip = buildPruningTable(N_SLICE1 * N_FLIP, ALL_MOVES, (i, m) => {
-    const slice = i % N_SLICE1;
-    const flip = (i / N_SLICE1) | 0;
-    return T.flip[flip * 18 + m] * N_SLICE1 + ((T.FRtoBR[slice * 24 * 18 + m] / 24) | 0);
-  });
-
-  T.sliceURFtoDLFParity = buildPruningTable(N_SLICE2 * N_URFtoDLF * N_PARITY, MOVES2, (i, m) => {
-    const parity = i % 2;
-    const slice = ((i / 2) | 0) % N_SLICE2;
-    const c = (i / 2 / N_SLICE2) | 0;
-    return (T.URFtoDLF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
-  });
-  T.sliceURtoDFParity = buildPruningTable(N_SLICE2 * N_URtoDF * N_PARITY, MOVES2, (i, m) => {
-    const parity = i % 2;
-    const slice = ((i / 2) | 0) % N_SLICE2;
-    const c = (i / 2 / N_SLICE2) | 0;
-    return (T.URtoDF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
-  });
-  // The slice coordinate after each move, precomputed so the phase-1 inner
-  // loop needs one lookup instead of an index multiply and a division:
-  // sliceMove[slice * 18 + m] === (FRtoBR[(slice * 24) * 18 + m] / 24) | 0.
-  T.sliceMove = new Int32Array(N_SLICE1 * 18);
-  for (let s = 0; s < N_SLICE1; s++) {
-    const rowBase = s * 24 * 18;
-    const outBase = s * 18;
-    for (let m = 0; m < 18; m++) T.sliceMove[outBase + m] = (T.FRtoBR[rowBase + m] / 24) | 0;
+  {
+    // flipTwist BFS: typed queue, per-state index split (one division per
+    // state, not per edge) and the flip transitions pre-multiplied by
+    // N_TWIST, so the edge loop is two lookups and an add. Same graph and
+    // same distances as any BFS over it.
+    const size = N_FLIP * N_TWIST;
+    const table = new Uint8Array(size).fill(255);
+    table[0] = 0;
+    const flipProd = new Int32Array(N_FLIP * 18);
+    for (let i = 0; i < N_FLIP * 18; i++) flipProd[i] = T.flip[i] * N_TWIST;
+    const queue = new Int32Array(size);
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = 0;
+    while (head < tail) {
+      const i = queue[head++];
+      const d = table[i];
+      const flip = (i / N_TWIST) | 0;
+      const twist = i - flip * N_TWIST;
+      const fB = flip * 18;
+      const tB = twist * 18;
+      for (let m = 0; m < 18; m++) {
+        const j = flipProd[fB + m] + T.twist[tB + m];
+        if (table[j] === 255) {
+          table[j] = d + 1;
+          queue[tail++] = j;
+        }
+      }
+    }
+    T.flipTwist = table;
   }
+  T.sliceTwist = buildSlicePruning(N_SLICE1 * N_TWIST, T.twist);
+  T.sliceFlip = buildSlicePruning(N_SLICE1 * N_FLIP, T.flip);
+  T.sliceURFtoDLFParity = buildParityPruning(N_SLICE2 * N_URFtoDLF * N_PARITY, T.URFtoDLF);
+  T.sliceURtoDFParity = buildParityPruning(N_SLICE2 * N_URtoDF * N_PARITY, T.URtoDF);
   T.ready = true;
 }
 
@@ -656,6 +773,10 @@ function solveCube(cube, { maxLength = 21, nodes = Infinity, first = false } = {
   const sDF = T.sliceURtoDFParity;
   const sDLF = T.sliceURFtoDLFParity;
   const sliceMove = T.sliceMove;
+  const ftT = T.flipTwist;
+  const urulT = T.URtoUL;
+  const ubdfT = T.UBtoDF;
+  const mergeT = T.merge;
 
   function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
     if (++spent > nodes) {
@@ -697,10 +818,10 @@ function solveCube(cube, { maxLength = 21, nodes = Infinity, first = false } = {
       urftodlf = urfT[urftodlf * 18 + m];
       frtobr = frT[frtobr * 18 + m];
       parity = PARITY_FLAT[parity * 18 + m];
-      urtoul = T.URtoUL[urtoul * 18 + m];
-      ubtodf = T.UBtoDF[ubtodf * 18 + m];
+      urtoul = urulT[urtoul * 18 + m];
+      ubtodf = ubdfT[ubtodf * 18 + m];
     }
-    const urtodf = T.merge[urtoul * 336 + ubtodf];
+    const urtodf = mergeT[urtoul * 336 + ubtodf];
     if (urtodf < 0) return;
     const last = d1 === 0 ? 6 : FACE_OF[path[d1 - 1]];
     const fb2 = frtobr * 2 + parity;
@@ -723,6 +844,7 @@ function solveCube(cube, { maxLength = 21, nodes = Infinity, first = false } = {
       stop = true;
       return;
     }
+    if (ftT[flip * N_TWIST + twist] > togo) return;
     const fS = N_SLICE1 * flip + slice;
     const tS = N_SLICE1 * twist + slice;
     if (togo === 0) {
